@@ -75,11 +75,12 @@ GRAFANA_PORT=$(docker port "${PREFIX}-grafana" 3000/tcp | head -1 | awk -F: '{pr
 [[ "$GRAFANA_PORT" =~ ^[0-9]+$ ]]
 BASE="http://127.0.0.1:${GRAFANA_PORT}"
 
-for _ in $(seq 1 90); do
-  if curl -fsS "$BASE/api/health" >/dev/null 2>&1; then break; fi
-  sleep 1
-done
-curl -fsS "$BASE/api/health" >/dev/null
+if ! "$ROOT/tests/grafana/wait-for-grafana.sh" "$BASE"; then
+  echo "Grafana startup wait failed; container diagnostics follow" >&2
+  docker inspect -f 'running={{.State.Running}} status={{.State.Status}} exit={{.State.ExitCode}} error={{.State.Error}}' "${PREFIX}-grafana" >&2 || true
+  docker logs "${PREFIX}-grafana" >&2 || true
+  exit 1
+fi
 
 DASHBOARD=""
 for _ in $(seq 1 30); do

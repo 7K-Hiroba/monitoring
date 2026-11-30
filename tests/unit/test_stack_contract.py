@@ -370,16 +370,38 @@ esac
             text = path.read_text()
             for line in text.splitlines():
                 if "7K-Hiroba/workflows/" in line and "uses:" in line:
-                    self.assertIn("f092eab6bb07de64a2d6f2e35ac4c65fca794f76", line, f"{path}: mutable workflow pin")
+                    self.assertIn("4c3bc67f00b05025c55c0ca9efee0aa01f3afef5 # v2.2.0", line, f"{path}: mutable workflow pin")
 
-    def test_edge_release_is_manual_only_and_pin_unchanged(self):
+    def test_workflow_direct_checkouts_use_the_same_approved_release(self):
+        for path in (ROOT / ".github/workflows").glob("*.yml"):
+            workflow = self.load(path.relative_to(ROOT).as_posix())
+            for job in workflow["jobs"].values():
+                for step in job.get("steps", []):
+                    with_block = step.get("with", {})
+                    if with_block.get("repository") == "7K-Hiroba/workflows":
+                        self.assertEqual("4c3bc67f00b05025c55c0ca9efee0aa01f3afef5", with_block.get("ref"), path)
+                        self.assertIn("ref: 4c3bc67f00b05025c55c0ca9efee0aa01f3afef5 # v2.2.0", path.read_text())
+
+    def test_release_please_component_tag_identity_is_single_v(self):
+        config = self.load("release-please-config.json")
+        self.assertFalse(config["separate-pull-requests"])
+        for path, component in {
+            "charts/monitoring": "chart-monitoring",
+            "packages/monitoring-stack": "package-monitoring-stack",
+            "packages/observability-pack": "package-observability-pack",
+        }.items():
+            package = config["packages"][path]
+            self.assertEqual(component, package["component"])
+            self.assertIs(False, package.get("include-v-in-tag"))
+
+    def test_edge_release_is_manual_only_and_signed_pin(self):
         edge = self.load(".github/workflows/edge.yml")
         triggers = edge.get("on") or edge.get(True) or {}
         self.assertNotIn("push", triggers, "merges must not trigger edge publication")
         self.assertIn("workflow_dispatch", triggers, "edge must remain manually dispatchable")
         text = (ROOT / ".github/workflows/edge.yml").read_text()
         self.assertIn(
-            "7K-Hiroba/workflows/.github/workflows/edge.yml@f092eab6bb07de64a2d6f2e35ac4c65fca794f76 # v2.0.3",
+            "7K-Hiroba/workflows/.github/workflows/edge.yml@4c3bc67f00b05025c55c0ca9efee0aa01f3afef5 # v2.2.0",
             text,
         )
         self.assertIn("packages: write", text)

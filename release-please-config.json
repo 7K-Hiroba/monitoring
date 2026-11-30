@@ -14,7 +14,8 @@
       "extra-files": [
         "Chart.yaml"
       ],
-      "component": "chart-monitoring"
+      "component": "chart-monitoring",
+      "include-v-in-tag": false
     },
     "packages/monitoring-stack": {
       "release-type": "simple",
@@ -24,7 +25,8 @@
       "extra-files": [
         "package.yaml"
       ],
-      "component": "package-monitoring-stack"
+      "component": "package-monitoring-stack",
+      "include-v-in-tag": false
     },
     "packages/observability-pack": {
       "release-type": "simple",
@@ -34,7 +36,8 @@
       "extra-files": [
         "package.yaml"
       ],
-      "component": "package-observability-pack"
+      "component": "package-observability-pack",
+      "include-v-in-tag": false
     }
   }
 }
