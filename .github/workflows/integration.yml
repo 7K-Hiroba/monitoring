@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: 7K-Hiroba/workflows
-          ref: e105f9c1dd3b305b2141be37ccc773683992f67a # v2.1.2
+          ref: 4c3bc67f00b05025c55c0ca9efee0aa01f3afef5 # v2.2.0
           path: .hiroba/workflows
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with: {python-version: "3.11"}
@@ -38,7 +38,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
   integration:
-    uses: 7K-Hiroba/workflows/.github/workflows/test-stack.yml@e105f9c1dd3b305b2141be37ccc773683992f67a # v2.1.2
+    uses: 7K-Hiroba/workflows/.github/workflows/test-stack.yml@4c3bc67f00b05025c55c0ca9efee0aa01f3afef5 # v2.2.0
     # The PR check remains associated with the head; the default checkout binds
     # evidence to the exact merge tree (or push SHA) being tested.
     with: {root: .}
