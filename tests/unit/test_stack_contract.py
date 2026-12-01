@@ -32,10 +32,10 @@ class StackContractTests(unittest.TestCase):
         expected = {
             "mimir-distributed": ("6.2.2", "oci://ghcr.io/grafana/helm-charts"),
             "grafana": ("14.5.0", "oci://ghcr.io/grafana-community/helm-charts"),
-            "loki": ("7.7.0", "https://grafana.github.io/helm-charts"),
-            "alloy": ("1.6.0", "https://grafana.github.io/helm-charts"),
-            "kube-state-metrics": ("9.0.1", "https://prometheus-community.github.io/helm-charts"),
-            "prometheus-node-exporter": ("5.2.0", "https://prometheus-community.github.io/helm-charts"),
+            "loki": ("7.7.0", "oci://ghcr.io/grafana/helm-charts"),
+            "alloy": ("1.16.0", "oci://ghcr.io/grafana/helm-charts"),
+            "kube-state-metrics": ("9.0.1", "oci://ghcr.io/prometheus-community/charts"),
+            "prometheus-node-exporter": ("5.2.0", "oci://ghcr.io/prometheus-community/charts"),
         }
         self.assertEqual(
             expected,
@@ -52,20 +52,44 @@ class StackContractTests(unittest.TestCase):
         )
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        self.assertEqual("1bdf72185d42edc4a68589247011cb8c26dcde928f3878e07d6631868d151a52", module.ARCHIVE_CONTRACTS["mimir-distributed"]["sha256"])
-        self.assertEqual("e243e77eba1bf3078e6adc0979d694c0e00b998e07875cfb7800a7f5fb69c245", module.ARCHIVE_CONTRACTS["grafana"]["sha256"])
-        self.assertEqual("sha256:45107a5f1a17f080791834fb1e90d9d5d6b32802506ca9960e6103001bcacf4b", module.ARCHIVE_CONTRACTS["mimir-distributed"]["oci"].split("@", 1)[1])
-        self.assertEqual("sha256:ed4f62a8132a3cae18ef7db5ea1e727e08d2e1fdd87f24819dcf9d7b267f3b0c", module.ARCHIVE_CONTRACTS["grafana"]["oci"].split("@", 1)[1])
+        expected_archives = {
+            "mimir-distributed": (
+                "1bdf72185d42edc4a68589247011cb8c26dcde928f3878e07d6631868d151a52",
+                "sha256:45107a5f1a17f080791834fb1e90d9d5d6b32802506ca9960e6103001bcacf4b",
+            ),
+            "grafana": (
+                "e243e77eba1bf3078e6adc0979d694c0e00b998e07875cfb7800a7f5fb69c245",
+                "sha256:ed4f62a8132a3cae18ef7db5ea1e727e08d2e1fdd87f24819dcf9d7b267f3b0c",
+            ),
+            "loki": (
+                "174c803546f65879a5b4dac60d2780621fd69bc790c1e66de936046e43ccbc43",
+                "sha256:8d708161a019689e331fd04769e2b4232d01fbb7f627551bd63d6b89438a3aba",
+            ),
+            "alloy": (
+                "efb95c875245af3c73a93b50331dfcece7cd573d5f788d934748a741c9c1747a",
+                "sha256:b55a879497d59b66b65c9147d1e4fe3d25f93e18aff046bdf014fbcf8871ea87",
+            ),
+            "kube-state-metrics": (
+                "1a06f8bb44c545ade532f26ed11d8ae84753220e8c02e93c129618d9157420a5",
+                "sha256:eaa4f3a6747db7e678480ff6224194931b26efa439b1e23111da6e742900b558",
+            ),
+            "prometheus-node-exporter": (
+                "1c08ea060090d5d84659af7f2813fea9040a153daa72843655228c55c117362e",
+                "sha256:4422191e9ffe05a2181a5cf64f3f203baaa65a6898f87247d9d0e0bb2a331154",
+            ),
+        }
+        self.assertEqual(set(expected_archives), set(module.ARCHIVE_CONTRACTS))
+        for name, (archive_sha256, manifest_digest) in expected_archives.items():
+            with self.subTest(name=name, check="reviewed archive identity"):
+                self.assertEqual(archive_sha256, module.ARCHIVE_CONTRACTS[name]["sha256"])
+                self.assertEqual(manifest_digest, module.ARCHIVE_CONTRACTS[name]["oci"].split("@", 1)[1])
 
         with tempfile.TemporaryDirectory() as temporary:
             chart = Path(temporary) / "chart"
             (chart / "charts").mkdir(parents=True)
             for name in ("Chart.yaml", "Chart.lock"):
                 (chart / name).write_bytes((ROOT / "charts/monitoring" / name).read_bytes())
-            payloads = {
-                "mimir-distributed": b"mimir reviewed archive",
-                "grafana": b"grafana reviewed archive",
-            }
+            payloads = {name: f"{name} reviewed archive".encode() for name in module.DEPENDENCIES}
             contracts = {}
             for name, payload in payloads.items():
                 (chart / "charts" / f"{name}-{module.DEPENDENCIES[name]['version']}.tgz").write_bytes(payload)
@@ -80,36 +104,45 @@ class StackContractTests(unittest.TestCase):
                 pulled.write_bytes(payloads[name])
                 return pulled
 
-            with mock.patch.dict(module.ARCHIVE_CONTRACTS, contracts):
+            with mock.patch.dict(module.ARCHIVE_CONTRACTS, contracts, clear=True):
                 receipts = module.verify_locked_archives(chart, puller)
-                self.assertEqual({"mimir-distributed", "grafana"}, {item["name"] for item in receipts})
+                self.assertEqual(set(payloads), {item["name"] for item in receipts})
                 for item in receipts:
                     self.assertEqual(contracts[item["name"]]["sha256"], item["archiveSha256"])
+                    self.assertEqual("sha256:" + item["archiveSha256"], item["ociLayerDigest"])
 
-                with self.assertRaisesRegex(ValueError, "archive SHA-256 mismatch"):
-                    (chart / "charts" / "mimir-distributed-6.2.2.tgz").write_bytes(b"changed")
-                    module.verify_locked_archives(chart, puller)
-                (chart / "charts" / "mimir-distributed-6.2.2.tgz").write_bytes(payloads["mimir-distributed"])
-
-                with self.assertRaisesRegex(ValueError, "missing locked archive"):
-                    (chart / "charts" / "grafana-14.5.0.tgz").unlink()
-                    module.verify_locked_archives(chart, puller)
-                (chart / "charts" / "grafana-14.5.0.tgz").write_bytes(payloads["grafana"])
-
-                def mismatched_puller(reference, destination):
-                    pulled = destination / "pulled.tgz"
-                    pulled.write_bytes(b"wrong OCI bytes")
-                    return pulled
-
-                with self.assertRaisesRegex(ValueError, "digest-pinned OCI bytes differ"):
-                    module.verify_locked_archives(chart, mismatched_puller)
+                for name, payload in payloads.items():
+                    archive = chart / "charts" / f"{name}-{module.DEPENDENCIES[name]['version']}.tgz"
+                    with self.subTest(name=name, check="archive mismatch"):
+                        archive.write_bytes(b"changed")
+                        with self.assertRaisesRegex(ValueError, "archive SHA-256 mismatch"):
+                            module.verify_locked_archives(chart, puller)
+                        archive.write_bytes(payload)
+                    with self.subTest(name=name, check="missing archive"):
+                        archive.unlink()
+                        with self.assertRaisesRegex(ValueError, "missing locked archive"):
+                            module.verify_locked_archives(chart, puller)
+                        archive.write_bytes(payload)
+                    with self.subTest(name=name, check="OCI mismatch"):
+                        def mismatched_puller(reference, destination, target=name):
+                            pulled_name = reference.rsplit("/", 1)[1].split("@", 1)[0]
+                            pulled = destination / "pulled.tgz"
+                            pulled.write_bytes(b"wrong OCI bytes" if pulled_name == target else payloads[pulled_name])
+                            return pulled
+                        with self.assertRaisesRegex(ValueError, "digest-pinned OCI bytes differ"):
+                            module.verify_locked_archives(chart, mismatched_puller)
 
             chart_yaml = yaml.safe_load((chart / "Chart.yaml").read_text())
-            for name, repository in (
-                ("mimir-distributed", "https://github.com/example/mimir.tgz"),
-                ("grafana", "oci://example.invalid/unapproved"),
-            ):
-                with self.subTest(repository=repository):
+            rejected_repositories = {
+                "mimir-distributed": "https://github.com/example/mimir.tgz",
+                "grafana": "oci://example.invalid/unapproved",
+                "loki": "https://grafana.github.io/helm-charts",
+                "alloy": "https://grafana.github.io/helm-charts",
+                "kube-state-metrics": "https://prometheus-community.github.io/helm-charts",
+                "prometheus-node-exporter": "https://prometheus-community.github.io/helm-charts",
+            }
+            for name, repository in rejected_repositories.items():
+                with self.subTest(name=name, check="rejected repository"):
                     changed = yaml.safe_load((chart / "Chart.yaml").read_text())
                     for entry in changed["dependencies"]:
                         if entry["name"] == name:

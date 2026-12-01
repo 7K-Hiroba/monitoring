@@ -6,16 +6,16 @@ dependencies:
   repository: oci://ghcr.io/grafana-community/helm-charts
   version: 14.5.0
 - name: loki
-  repository: https://grafana.github.io/helm-charts
+  repository: oci://ghcr.io/grafana/helm-charts
   version: 7.7.0
 - name: alloy
-  repository: https://grafana.github.io/helm-charts
-  version: 1.6.0
+  repository: oci://ghcr.io/grafana/helm-charts
+  version: 1.16.0
 - name: kube-state-metrics
-  repository: https://prometheus-community.github.io/helm-charts
+  repository: oci://ghcr.io/prometheus-community/charts
   version: 9.0.1
 - name: prometheus-node-exporter
-  repository: https://prometheus-community.github.io/helm-charts
+  repository: oci://ghcr.io/prometheus-community/charts
   version: 5.2.0
-digest: sha256:b095355771199a83ff277898955d5851e8882fa937efbe00a24bb2893005315d
-generated: "2026-12-01T15:37:44.941421598Z"
+digest: sha256:a2cb1542cef04809ae9140507148b953ca4f8861b7e095e5969fb3027a98cdf8
+generated: "2026-12-01T16:59:53.158089219Z"
