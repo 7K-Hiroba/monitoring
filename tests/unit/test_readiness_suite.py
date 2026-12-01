@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
+import os
+import socket
 import unittest
+import urllib.error
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -30,9 +35,11 @@ class FakeOpener:
     def __init__(self, handler):
         self.handler = handler
         self.requests = []
+        self.timeouts = []
 
     def open(self, request, timeout):
         self.requests.append(request)
+        self.timeouts.append(timeout)
         return FakeResponse(self.handler(request.full_url))
 
 
@@ -178,6 +185,120 @@ class ReadinessSuiteTests(unittest.TestCase):
             return payload
         with self.assertRaisesRegex(ValueError, "rule evaluation"):
             self.verify_with(failed_rule)
+
+    def transient_verifier(self, handler, deadline=3):
+        verifier = self.verifier()
+        opener = FakeOpener(handler)
+        verifier["OPENER"] = opener
+        verifier["ALLOW_PLAINTEXT"] = True
+        verifier["TRANSIENT_RETRY_DEADLINE_SECONDS"] = deadline
+        verifier["RETRY_POLL_SECONDS"] = 1
+        now = [0.0]
+        verifier["time"].monotonic = lambda: now[0]
+        verifier["time"].sleep = lambda seconds: now.__setitem__(0, now[0] + seconds)
+        return verifier, opener, now
+
+    def transient_once(self, error):
+        calls = {"query": 0}
+        def handler(url):
+            if "/api/datasources/proxy/" in url:
+                calls["query"] += 1
+                if calls["query"] == 1:
+                    raise error
+            return self.successful_payload(url)
+        return handler, calls
+
+    def test_verifier_retries_only_bounded_transient_errors(self):
+        errors = [
+            urllib.error.HTTPError("http://service/query", code, "temporary", {}, None)
+            for code in (500, 502, 503, 504)
+        ]
+        errors.extend([
+            urllib.error.URLError(ConnectionRefusedError(111, "connection refused")),
+            TimeoutError("timed out"),
+            urllib.error.URLError(socket.gaierror(socket.EAI_AGAIN, "temporary DNS failure")),
+        ])
+        for error in errors:
+            with self.subTest(error=type(error).__name__, detail=str(error)):
+                handler, calls = self.transient_once(error)
+                verifier, _, now = self.transient_verifier(handler)
+                checks = verifier["verify"](self.ci_context(), "")
+                self.assertEqual("monitoring-overview", checks["dashboards"][0]["uid"])
+                self.assertEqual(2, calls["query"])
+                self.assertLessEqual(now[0], 3)
+
+    def test_verifier_persistent_500_fails_at_the_real_deadline(self):
+        def persistent(url):
+            if "/api/datasources/proxy/" in url:
+                raise urllib.error.HTTPError(url, 500, "empty ring", {}, None)
+            return self.successful_payload(url)
+        verifier, _, now = self.transient_verifier(persistent)
+        with self.assertRaises(Exception) as raised:
+            verifier["verify"](self.ci_context(), "")
+        self.assertEqual("TransientReadinessError", type(raised.exception).__name__)
+        self.assertIn("3 seconds", str(raised.exception))
+        self.assertEqual(3, now[0])
+        self.assertGreaterEqual(raised.exception.attempts, 2)
+        self.assertEqual(3, raised.exception.deadline_seconds)
+        self.assertTrue(all(0 < timeout <= 3 for timeout in verifier["OPENER"].timeouts))
+
+    def test_verifier_http_400_and_404_never_retry(self):
+        for code in (400, 404):
+            with self.subTest(code=code):
+                def rejected(url):
+                    if "/api/datasources/proxy/" in url:
+                        raise urllib.error.HTTPError(url, code, "rejected", {}, None)
+                    return self.successful_payload(url)
+                verifier, _, now = self.transient_verifier(rejected)
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    verifier["verify"](self.ci_context(), "")
+                self.assertEqual(code, raised.exception.code)
+                self.assertEqual(0, now[0])
+
+    def test_semantic_assertions_never_use_transient_retry(self):
+        calls = {"query": 0}
+        def unsuccessful_query(url):
+            if "/api/datasources/proxy/" in url:
+                calls["query"] += 1
+                return {"status": "error", "error": "semantic failure"}
+            return self.successful_payload(url)
+        verifier, _, now = self.transient_verifier(unsuccessful_query)
+        with self.assertRaisesRegex(ValueError, "panel query"):
+            verifier["verify"](self.ci_context(), "")
+        self.assertEqual(1, calls["query"])
+        self.assertEqual(0, now[0])
+
+    def test_failed_outcome_preserves_partial_checks_and_sanitizes_diagnostics(self):
+        def persistent(url):
+            if "/api/datasources/proxy/" in url:
+                raise urllib.error.HTTPError(
+                    url, 500, "token=secret-value query=topsecret", {}, None
+                )
+            return self.successful_payload(url)
+        verifier, _, _ = self.transient_verifier(persistent)
+        context = self.ci_context()
+        output = mock.mock_open()
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, {"OBSERVABILITY_INPUT": json.dumps(context)}), \
+             mock.patch("builtins.open", output), \
+             mock.patch.object(verifier["sys"], "stderr", stderr), \
+             self.assertRaises(SystemExit) as raised:
+            verifier["main"]()
+        self.assertEqual(1, raised.exception.code)
+        handle = output()
+        serialized = "".join(call.args[0] for call in handle.write.call_args_list)
+        outcome = json.loads(serialized)
+        self.assertEqual("failed", outcome["result"])
+        self.assertEqual("folder-ci", outcome["checks"]["folder"]["uid"])
+        self.assertEqual("Mimir", outcome["checks"]["datasources"][0]["name"])
+        self.assertEqual([], outcome["checks"]["dashboards"])
+        failure = outcome["failure"]
+        self.assertEqual("HTTPError", failure["type"])
+        self.assertEqual(3, failure["deadlineSeconds"])
+        self.assertGreaterEqual(failure["attempts"], 2)
+        self.assertNotIn("secret-value", serialized + stderr.getvalue())
+        self.assertNotIn("topsecret", serialized + stderr.getvalue())
+        self.assertNotIn("?", failure["operation"])
 
 
 if __name__ == "__main__":

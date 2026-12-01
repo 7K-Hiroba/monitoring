@@ -35,17 +35,60 @@ spec:
             import datetime
             import json
             import os
+            import re
+            import socket
             import sys
+            import time
+            import urllib.error
             import urllib.parse
             import urllib.request
 
             ALLOW_PLAINTEXT = False
+            REQUEST_TIMEOUT_SECONDS = 15
+            # The failed CI run exposed a 66-second Mimir Retry-After interval.
+            # Cover that hint plus bounded headroom, well below the 600s suite limit.
+            TRANSIENT_RETRY_DEADLINE_SECONDS = 120
+            RETRY_POLL_SECONDS = 1
+            RETRYABLE_HTTP_STATUS = {500, 502, 503, 504}
 
             class RejectRedirects(urllib.request.HTTPRedirectHandler):
                 def redirect_request(self, request, fp, code, msg, headers, newurl):
                     return None
 
             OPENER = urllib.request.build_opener(RejectRedirects)
+
+            def sanitize(value):
+                text = str(value)
+                text = re.sub(r"(?i)\b(token|api[_-]?key|password|secret|query)=([^\s&]+)", r"\1=[redacted]", text)
+                text = re.sub(r"(?i)(bearer\s+)[^\s,]+", r"\1[redacted]", text)
+                text = re.sub(r"://[^\s/:@]+:[^\s/:@]+@", "://[redacted]@", text)
+                return text[:500]
+
+            def is_transient_error(error):
+                if isinstance(error, urllib.error.HTTPError):
+                    return error.code in RETRYABLE_HTTP_STATUS
+                if isinstance(error, (TimeoutError, ConnectionError)):
+                    return True
+                if isinstance(error, socket.gaierror):
+                    return error.errno == socket.EAI_AGAIN
+                if isinstance(error, urllib.error.URLError):
+                    reason = error.reason
+                    return isinstance(reason, (TimeoutError, ConnectionError)) or (
+                        isinstance(reason, socket.gaierror) and reason.errno == socket.EAI_AGAIN
+                    )
+                return False
+
+            class TransientReadinessError(ValueError):
+                def __init__(self, operation, cause, attempts, deadline_seconds):
+                    self.operation = operation
+                    self.error_type = type(cause).__name__
+                    self.error_message = sanitize(str(cause))
+                    self.attempts = attempts
+                    self.deadline_seconds = deadline_seconds
+                    super().__init__(
+                        f"{operation} failed after {attempts} attempts over {deadline_seconds} seconds: "
+                        f"{self.error_type}: {self.error_message}"
+                    )
 
             def get(base, path, token="", tenant=""):
                 if not isinstance(base, str):
@@ -60,13 +103,39 @@ spec:
                     headers["Authorization"] = "Bearer " + token
                 if tenant:
                     headers["X-Scope-OrgID"] = tenant
-                request = urllib.request.Request(base.rstrip("/") + path, headers=headers, method="GET")
-                with OPENER.open(request, timeout=15) as response:
-                    if response.status != 200:
-                        raise ValueError("readiness endpoint failed")
-                    return json.load(response)
+                operation = urllib.parse.urlsplit(path).path or "readiness request"
+                deadline = time.monotonic() + TRANSIENT_RETRY_DEADLINE_SECONDS
+                attempts = 0
+                last_error = None
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        if last_error is not None:
+                            raise TransientReadinessError(
+                                operation, last_error, attempts, TRANSIENT_RETRY_DEADLINE_SECONDS
+                            ) from last_error
+                        raise ValueError("transient retry deadline must be positive")
+                    attempts += 1
+                    request = urllib.request.Request(base.rstrip("/") + path, headers=headers, method="GET")
+                    try:
+                        with OPENER.open(
+                            request, timeout=min(REQUEST_TIMEOUT_SECONDS, max(0.001, remaining))
+                        ) as response:
+                            if response.status != 200:
+                                raise ValueError("readiness endpoint failed")
+                            return json.load(response)
+                    except Exception as error:
+                        if not is_transient_error(error):
+                            raise
+                        last_error = error
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TransientReadinessError(
+                                operation, last_error, attempts, TRANSIENT_RETRY_DEADLINE_SECONDS
+                            ) from last_error
+                        time.sleep(min(RETRY_POLL_SECONDS, remaining))
 
-            def finish(context, result, checks):
+            def finish(context, result, checks, failure=None):
                 now = datetime.datetime.now(datetime.timezone.utc)
                 context["run"]["finishedAt"] = now.isoformat().replace("+00:00", "Z")
                 context["expiresAt"] = (now + datetime.timedelta(hours=1)).isoformat().replace("+00:00", "Z")
@@ -75,6 +144,8 @@ spec:
                 outcome["kind"] = "ObservabilityVerificationResult"
                 outcome["result"] = result
                 outcome["checks"] = checks
+                if failure is not None:
+                    outcome["failure"] = failure
                 with open("/tmp/outcome.json", "w") as output:
                     json.dump(outcome, output, separators=(",", ":"), sort_keys=True)
                 if result != "passed":
@@ -126,15 +197,19 @@ spec:
                     raise ValueError("panel datasource is ambiguous or missing")
                 return matches[0].get("uid", "")
 
-            def verify(context, token):
+            def verify(context, token, progress=None):
                 grafana = context["grafanaBaseUrl"]
                 metrics = context["metricsBaseUrl"]
                 logs = context.get("logsBaseUrl", "")
-                checks = {}
+                if progress is None:
+                    progress = {"checks": {}, "operation": "readiness verification"}
+                checks = progress["checks"]
+                progress["operation"] = "Grafana folder query"
                 folders = get(grafana, "/api/folders", token)
                 folder = next(item for item in folders if item.get("title") == context["folder"])
                 checks["folder"] = {"state": "passed", "name": context["folder"], "uid": folder["uid"]}
 
+                progress["operation"] = "Grafana datasource query"
                 datasources = get(grafana, "/api/datasources", token)
                 checks["datasources"] = []
                 for declared in context["datasources"]:
@@ -147,6 +222,7 @@ spec:
                     checks["datasources"].append({"state": "passed", "logical": declared["logical"], "name": declared["name"], "type": declared["type"]})
 
                 checks["dashboards"] = []
+                progress["operation"] = "Grafana dashboard verification"
                 for declared in context["dashboards"]:
                     document = get(grafana, "/api/dashboards/uid/" + declared["uid"], token)
                     dashboard = document["dashboard"]
@@ -167,6 +243,7 @@ spec:
                                 reference = panel.get("datasource")
                             if resolve_datasource_uid(reference, variables, datasources) != context["datasource"]:
                                 raise ValueError("panel datasource is outside the approved selection")
+                            progress["operation"] = "Mimir panel query via Grafana datasource proxy"
                             query = get(grafana, "/api/datasources/proxy/uid/" + context["datasource"] + "/api/v1/query?" + urllib.parse.urlencode({"query": expression}), token)
                             require_success(query, "panel query")
                     slug = document["meta"].get("url", "").rstrip("/").split("/")[-1]
@@ -174,6 +251,7 @@ spec:
                         raise ValueError("dashboard slug missing")
                     checks["dashboards"].append({"state": "passed", "uid": declared["uid"], "title": declared["title"], "slug": slug})
 
+                progress["operation"] = "Mimir rule evaluation query"
                 rules_response = get(metrics, "/prometheus/api/v1/rules")
                 require_success(rules_response, "rule query")
                 groups = rules_response.get("data", {}).get("groups", [])
@@ -187,19 +265,33 @@ spec:
                             raise ValueError("rule evaluation failed")
                     checks["rules"].append({"state": "passed", "file": declared["file"], "evaluation": declared["evaluation"]})
                 if logs:
+                    progress["operation"] = "Loki label query"
                     require_success(get(logs, "/loki/api/v1/labels", tenant=context["org"]), "Loki label query")
+                progress["operation"] = "readiness verification complete"
                 return checks
 
             def main():
                 global ALLOW_PLAINTEXT
                 context = json.loads(os.environ["OBSERVABILITY_INPUT"])
                 ALLOW_PLAINTEXT = context["suite"]["profile"] == "ci"
+                progress = {"checks": {}, "operation": "readiness initialization"}
                 try:
-                    checks = verify(context, os.environ.get("GRAFANA_TOKEN", ""))
+                    checks = verify(context, os.environ.get("GRAFANA_TOKEN", ""), progress)
                     finish(context, "passed", checks)
                 except Exception as error:
-                    print(f"readiness verification failed: {type(error).__name__}: {error}", file=sys.stderr)
-                    finish(context, "failed", {})
+                    failure = {
+                        "operation": sanitize(getattr(error, "operation", progress["operation"])),
+                        "type": getattr(error, "error_type", type(error).__name__),
+                        "message": sanitize(getattr(error, "error_message", str(error))),
+                    }
+                    if hasattr(error, "attempts"):
+                        failure["attempts"] = error.attempts
+                        failure["deadlineSeconds"] = error.deadline_seconds
+                    print(
+                        f"readiness verification failed: {json.dumps(failure, sort_keys=True)}",
+                        file=sys.stderr,
+                    )
+                    finish(context, "failed", progress["checks"], failure)
 
             if __name__ == "__main__":
                 main()
