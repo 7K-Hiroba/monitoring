@@ -1,9 +1,9 @@
 dependencies:
 - name: mimir-distributed
-  repository: https://grafana.github.io/helm-charts
+  repository: oci://ghcr.io/grafana/helm-charts
   version: 6.2.2
 - name: grafana
-  repository: https://grafana-community.github.io/helm-charts
+  repository: oci://ghcr.io/grafana-community/helm-charts
   version: 14.5.0
 - name: loki
   repository: https://grafana.github.io/helm-charts
@@ -17,5 +17,5 @@ dependencies:
 - name: prometheus-node-exporter
   repository: https://prometheus-community.github.io/helm-charts
   version: 5.2.0
-digest: sha256:0fd908efeaa4812a7bcbe50921c60fca32379255b2b2fafda900e74c446e1fcf
-generated: "2026-11-21T22:29:07.762992412Z"
+digest: sha256:b095355771199a83ff277898955d5851e8882fa937efbe00a24bb2893005315d
+generated: "2026-12-01T15:37:44.941421598Z"

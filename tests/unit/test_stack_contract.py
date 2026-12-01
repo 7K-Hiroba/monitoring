@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -29,19 +30,98 @@ class StackContractTests(unittest.TestCase):
         chart = self.load("charts/monitoring/Chart.yaml")
         dependencies = {entry["name"]: entry for entry in chart.get("dependencies", [])}
         expected = {
-            "mimir-distributed": "6.2.2",
-            "grafana": "14.5.0",
-            "loki": "7.7.0",
-            "alloy": "1.6.0",
-            "kube-state-metrics": "9.0.1",
-            "prometheus-node-exporter": "5.2.0",
+            "mimir-distributed": ("6.2.2", "oci://ghcr.io/grafana/helm-charts"),
+            "grafana": ("14.5.0", "oci://ghcr.io/grafana-community/helm-charts"),
+            "loki": ("7.7.0", "https://grafana.github.io/helm-charts"),
+            "alloy": ("1.6.0", "https://grafana.github.io/helm-charts"),
+            "kube-state-metrics": ("9.0.1", "https://prometheus-community.github.io/helm-charts"),
+            "prometheus-node-exporter": ("5.2.0", "https://prometheus-community.github.io/helm-charts"),
         }
-        self.assertEqual(expected, {name: entry["version"] for name, entry in dependencies.items()})
+        self.assertEqual(
+            expected,
+            {name: (entry["version"], entry["repository"]) for name, entry in dependencies.items()},
+        )
         self.assertNotIn("kube-prometheus-stack", dependencies)
         for name, entry in dependencies.items():
-            self.assertTrue(entry["repository"].startswith("https://"), name)
             self.assertTrue(entry["condition"].startswith("components."), name)
         self.assertEqual("1.13.0", self.load("contracts/post-alloy-labels/v1.yaml")["alloyVersion"])
+
+    def test_locked_dependency_archives_and_repositories_fail_closed(self):
+        spec = importlib.util.spec_from_file_location(
+            "monitoring_locked_dependencies", ROOT / "tests/stack/verify-locked-dependencies.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertEqual("1bdf72185d42edc4a68589247011cb8c26dcde928f3878e07d6631868d151a52", module.ARCHIVE_CONTRACTS["mimir-distributed"]["sha256"])
+        self.assertEqual("e243e77eba1bf3078e6adc0979d694c0e00b998e07875cfb7800a7f5fb69c245", module.ARCHIVE_CONTRACTS["grafana"]["sha256"])
+        self.assertEqual("sha256:45107a5f1a17f080791834fb1e90d9d5d6b32802506ca9960e6103001bcacf4b", module.ARCHIVE_CONTRACTS["mimir-distributed"]["oci"].split("@", 1)[1])
+        self.assertEqual("sha256:ed4f62a8132a3cae18ef7db5ea1e727e08d2e1fdd87f24819dcf9d7b267f3b0c", module.ARCHIVE_CONTRACTS["grafana"]["oci"].split("@", 1)[1])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            chart = Path(temporary) / "chart"
+            (chart / "charts").mkdir(parents=True)
+            for name in ("Chart.yaml", "Chart.lock"):
+                (chart / name).write_bytes((ROOT / "charts/monitoring" / name).read_bytes())
+            payloads = {
+                "mimir-distributed": b"mimir reviewed archive",
+                "grafana": b"grafana reviewed archive",
+            }
+            contracts = {}
+            for name, payload in payloads.items():
+                (chart / "charts" / f"{name}-{module.DEPENDENCIES[name]['version']}.tgz").write_bytes(payload)
+                contracts[name] = {
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                    "oci": f"oci://example.test/{name}@sha256:{'ab' * 32}",
+                }
+
+            def puller(reference, destination):
+                name = reference.rsplit("/", 1)[1].split("@", 1)[0]
+                pulled = destination / "pulled.tgz"
+                pulled.write_bytes(payloads[name])
+                return pulled
+
+            with mock.patch.dict(module.ARCHIVE_CONTRACTS, contracts):
+                receipts = module.verify_locked_archives(chart, puller)
+                self.assertEqual({"mimir-distributed", "grafana"}, {item["name"] for item in receipts})
+                for item in receipts:
+                    self.assertEqual(contracts[item["name"]]["sha256"], item["archiveSha256"])
+
+                with self.assertRaisesRegex(ValueError, "archive SHA-256 mismatch"):
+                    (chart / "charts" / "mimir-distributed-6.2.2.tgz").write_bytes(b"changed")
+                    module.verify_locked_archives(chart, puller)
+                (chart / "charts" / "mimir-distributed-6.2.2.tgz").write_bytes(payloads["mimir-distributed"])
+
+                with self.assertRaisesRegex(ValueError, "missing locked archive"):
+                    (chart / "charts" / "grafana-14.5.0.tgz").unlink()
+                    module.verify_locked_archives(chart, puller)
+                (chart / "charts" / "grafana-14.5.0.tgz").write_bytes(payloads["grafana"])
+
+                def mismatched_puller(reference, destination):
+                    pulled = destination / "pulled.tgz"
+                    pulled.write_bytes(b"wrong OCI bytes")
+                    return pulled
+
+                with self.assertRaisesRegex(ValueError, "digest-pinned OCI bytes differ"):
+                    module.verify_locked_archives(chart, mismatched_puller)
+
+            chart_yaml = yaml.safe_load((chart / "Chart.yaml").read_text())
+            for name, repository in (
+                ("mimir-distributed", "https://github.com/example/mimir.tgz"),
+                ("grafana", "oci://example.invalid/unapproved"),
+            ):
+                with self.subTest(repository=repository):
+                    changed = yaml.safe_load((chart / "Chart.yaml").read_text())
+                    for entry in changed["dependencies"]:
+                        if entry["name"] == name:
+                            entry["repository"] = repository
+                    (chart / "Chart.yaml").write_text(yaml.safe_dump(changed, sort_keys=False))
+                    with self.assertRaisesRegex(ValueError, "dependency repository mismatch"):
+                        module.validate_metadata(chart)
+                    (chart / "Chart.yaml").write_text(yaml.safe_dump(chart_yaml, sort_keys=False))
+
+        install = (ROOT / "tests/stack/install.sh").read_text()
+        self.assertLess(install.index("prepare-chart.py"), install.index("verify-locked-dependencies.py"))
+        self.assertLess(install.index("verify-locked-dependencies.py"), install.index("push_chart_version"))
 
     def test_central_local_and_client_topologies_have_explicit_components(self):
         for topology in ("central", "local", "client"):
