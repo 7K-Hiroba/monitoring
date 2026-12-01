@@ -370,7 +370,7 @@ esac
             text = path.read_text()
             for line in text.splitlines():
                 if "7K-Hiroba/workflows/" in line and "uses:" in line:
-                    self.assertIn("7a872e8ddc438aaff20a3d1ef5c100c36ec8d11f # v2.3.1", line, f"{path}: mutable workflow pin")
+                    self.assertIn("b4575a2ef6a0b169c6b7c4960a9fceaee2341492 # v2.3.2", line, f"{path}: mutable workflow pin")
 
     def test_workflow_direct_checkouts_use_the_same_approved_release(self):
         for path in (ROOT / ".github/workflows").glob("*.yml"):
@@ -379,8 +379,8 @@ esac
                 for step in job.get("steps", []):
                     with_block = step.get("with", {})
                     if with_block.get("repository") == "7K-Hiroba/workflows":
-                        self.assertEqual("7a872e8ddc438aaff20a3d1ef5c100c36ec8d11f", with_block.get("ref"), path)
-                        self.assertIn("ref: 7a872e8ddc438aaff20a3d1ef5c100c36ec8d11f # v2.3.1", path.read_text())
+                        self.assertEqual("b4575a2ef6a0b169c6b7c4960a9fceaee2341492", with_block.get("ref"), path)
+                        self.assertIn("ref: b4575a2ef6a0b169c6b7c4960a9fceaee2341492 # v2.3.2", path.read_text())
 
     def test_release_please_component_tag_identity_is_single_v(self):
         config = self.load("release-please-config.json")
@@ -401,7 +401,7 @@ esac
         self.assertIn("workflow_dispatch", triggers, "edge must remain manually dispatchable")
         text = (ROOT / ".github/workflows/edge.yml").read_text()
         self.assertIn(
-            "7K-Hiroba/workflows/.github/workflows/edge.yml@7a872e8ddc438aaff20a3d1ef5c100c36ec8d11f # v2.3.1",
+            "7K-Hiroba/workflows/.github/workflows/edge.yml@b4575a2ef6a0b169c6b7c4960a9fceaee2341492 # v2.3.2",
             text,
         )
         self.assertIn("packages: write", text)

@@ -3,5 +3,5 @@ on: {pull_request: {branches: [main]}}
 permissions: {contents: read}
 jobs:
   test:
-    uses: 7K-Hiroba/workflows/.github/workflows/test-packages.yml@7a872e8ddc438aaff20a3d1ef5c100c36ec8d11f # v2.3.1
+    uses: 7K-Hiroba/workflows/.github/workflows/test-packages.yml@b4575a2ef6a0b169c6b7c4960a9fceaee2341492 # v2.3.2
     with: {root: .}
