@@ -6,6 +6,6 @@ permissions: {contents: read}
 concurrency: {group: "hiroba-release-${{ github.repository }}", cancel-in-progress: false}
 jobs:
   edge:
-    uses: 7K-Hiroba/workflows/.github/workflows/edge.yml@5ec8420c81f9102b6e42e1d9d61aff5eee158c4f # v2.3.0
+    uses: 7K-Hiroba/workflows/.github/workflows/edge.yml@7a872e8ddc438aaff20a3d1ef5c100c36ec8d11f # v2.3.1
     with: {root: .}
     permissions: {contents: write, packages: write, id-token: write, attestations: write, actions: read, artifact-metadata: write}
