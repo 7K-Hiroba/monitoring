@@ -7,6 +7,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 import urllib.error
@@ -483,7 +484,7 @@ esac
             text = path.read_text()
             for line in text.splitlines():
                 if "7K-Hiroba/workflows/" in line and "uses:" in line:
-                    self.assertIn("fd6d0f59bac5fe919d53c2b1ad29047eb697fe15 # v2.3.3", line, f"{path}: mutable workflow pin")
+                    self.assertIn("5402252160db6fa514fb3e49f99ac26ea87d9ce9 # v2.4.0", line, f"{path}: mutable workflow pin")
 
     def test_workflow_direct_checkouts_use_the_same_approved_release(self):
         for path in (ROOT / ".github/workflows").glob("*.yml"):
@@ -492,8 +493,8 @@ esac
                 for step in job.get("steps", []):
                     with_block = step.get("with", {})
                     if with_block.get("repository") == "7K-Hiroba/workflows":
-                        self.assertEqual("fd6d0f59bac5fe919d53c2b1ad29047eb697fe15", with_block.get("ref"), path)
-                        self.assertIn("ref: fd6d0f59bac5fe919d53c2b1ad29047eb697fe15 # v2.3.3", path.read_text())
+                        self.assertEqual("5402252160db6fa514fb3e49f99ac26ea87d9ce9", with_block.get("ref"), path)
+                        self.assertIn("ref: 5402252160db6fa514fb3e49f99ac26ea87d9ce9 # v2.4.0", path.read_text())
 
     def test_release_please_component_tag_identity_is_single_v(self):
         config = self.load("release-please-config.json")
@@ -514,7 +515,7 @@ esac
         self.assertIn("workflow_dispatch", triggers, "edge must remain manually dispatchable")
         text = (ROOT / ".github/workflows/edge.yml").read_text()
         self.assertIn(
-            "7K-Hiroba/workflows/.github/workflows/edge.yml@fd6d0f59bac5fe919d53c2b1ad29047eb697fe15 # v2.3.3",
+            "7K-Hiroba/workflows/.github/workflows/edge.yml@5402252160db6fa514fb3e49f99ac26ea87d9ce9 # v2.4.0",
             text,
         )
         self.assertIn("packages: write", text)
@@ -1107,6 +1108,64 @@ class ReleaseGateBehaviorTests(unittest.TestCase):
         self.assertEqual(jobs["propose"]["if"], "needs.preflight.outputs.configured == 'true'")
         self.assertEqual(jobs["not-configured"]["if"], "needs.preflight.outputs.configured != 'true'")
         self.assertNotIn("secrets.", str(jobs["propose"]["if"]))
+
+        triggers = workflow.get("on", workflow.get(True, {}))
+        self.assertEqual(triggers["push"], {"branches": ["main"]})
+        dispatch = triggers["workflow_dispatch"]["inputs"]["component-path"]
+        self.assertEqual(dispatch["type"], "string")
+        self.assertIs(dispatch["required"], True)
+        self.assertNotIn("default", dispatch)
+        propose_with = jobs["propose"]["with"]
+        self.assertEqual(propose_with["component-path"], "${{ inputs.component-path }}")
+        for forbidden in ("release-as", "release-type", "component", "library-mode"):
+            self.assertNotIn(forbidden, propose_with)
+
+        producer_root = Path(os.environ.get("HIROBA_WORKFLOW_ROOT", ROOT / ".hiroba/workflows"))
+        producer_workflow = yaml.safe_load(
+            (producer_root / ".github/workflows/release-please.yml").read_text()
+        )
+        producer_steps = producer_workflow["jobs"]["propose"]["steps"]
+        by_id = {step.get("id"): step for step in producer_steps if step.get("id")}
+        self.assertIn("inputs.component-path == ''", by_id["select"]["if"])
+        self.assertNotIn("path", by_id["select"]["with"])
+        filtered = by_id["select-filtered"]
+        self.assertIn("inputs.component-path != ''", filtered["if"])
+        self.assertIn("inputs.library-mode == false", filtered["if"])
+        for forbidden in ("--release-as", "--release-type", "--component ", "--dry-run"):
+            self.assertNotIn(forbidden, filtered["run"])
+        self.assertIn("filtered component-path selection is forbidden in library mode", by_id["gate"]["run"])
+
+        scripts = str(producer_root / "scripts")
+        sys.path.insert(0, scripts)
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "monitoring_release_selection_contract", producer_root / "scripts/lib/release_selection.py"
+            )
+            selection = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(selection)
+            self.assertEqual(
+                selection.validate_component_path(ROOT, "charts/monitoring"), "charts/monitoring"
+            )
+            for value in (
+                "", "chart-monitoring", "charts/unknown", "./charts/monitoring",
+                "charts/monitoring/", "../charts/monitoring", "/charts/monitoring",
+                "charts\\monitoring",
+            ):
+                with self.subTest(component_path=value):
+                    with self.assertRaises(ValueError):
+                        selection.validate_component_path(ROOT, value)
+            with tempfile.TemporaryDirectory() as temporary:
+                ambiguous = Path(temporary)
+                config = json.loads((ROOT / "release-please-config.json").read_text())
+                config["packages"]["charts//monitoring"] = config["packages"]["charts/monitoring"]
+                (ambiguous / "release-please-config.json").write_text(json.dumps(config))
+                manifest = json.loads((ROOT / ".release-please-manifest.json").read_text())
+                manifest["charts//monitoring"] = manifest["charts/monitoring"]
+                (ambiguous / ".release-please-manifest.json").write_text(json.dumps(manifest))
+                with self.assertRaisesRegex(ValueError, "ambiguous normalized"):
+                    selection.validate_component_path(ambiguous, "charts/monitoring")
+        finally:
+            sys.path.remove(scripts)
 
 
 if __name__ == "__main__":
