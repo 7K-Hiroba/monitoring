@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: 7K-Hiroba/workflows
-          ref: b4575a2ef6a0b169c6b7c4960a9fceaee2341492 # v2.3.2
+          ref: fd6d0f59bac5fe919d53c2b1ad29047eb697fe15 # v2.3.3
           path: .hiroba/workflows
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with: {python-version: "3.11"}
@@ -37,7 +37,7 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
   repair:
     needs: resolve
-    uses: 7K-Hiroba/workflows/.github/workflows/release-chart.yml@b4575a2ef6a0b169c6b7c4960a9fceaee2341492 # v2.3.2
+    uses: 7K-Hiroba/workflows/.github/workflows/release-chart.yml@fd6d0f59bac5fe919d53c2b1ad29047eb697fe15 # v2.3.3
     with:
       root: .
       chart: "${{ inputs.chart }}"

@@ -483,7 +483,7 @@ esac
             text = path.read_text()
             for line in text.splitlines():
                 if "7K-Hiroba/workflows/" in line and "uses:" in line:
-                    self.assertIn("b4575a2ef6a0b169c6b7c4960a9fceaee2341492 # v2.3.2", line, f"{path}: mutable workflow pin")
+                    self.assertIn("fd6d0f59bac5fe919d53c2b1ad29047eb697fe15 # v2.3.3", line, f"{path}: mutable workflow pin")
 
     def test_workflow_direct_checkouts_use_the_same_approved_release(self):
         for path in (ROOT / ".github/workflows").glob("*.yml"):
@@ -492,8 +492,8 @@ esac
                 for step in job.get("steps", []):
                     with_block = step.get("with", {})
                     if with_block.get("repository") == "7K-Hiroba/workflows":
-                        self.assertEqual("b4575a2ef6a0b169c6b7c4960a9fceaee2341492", with_block.get("ref"), path)
-                        self.assertIn("ref: b4575a2ef6a0b169c6b7c4960a9fceaee2341492 # v2.3.2", path.read_text())
+                        self.assertEqual("fd6d0f59bac5fe919d53c2b1ad29047eb697fe15", with_block.get("ref"), path)
+                        self.assertIn("ref: fd6d0f59bac5fe919d53c2b1ad29047eb697fe15 # v2.3.3", path.read_text())
 
     def test_release_please_component_tag_identity_is_single_v(self):
         config = self.load("release-please-config.json")
@@ -514,7 +514,7 @@ esac
         self.assertIn("workflow_dispatch", triggers, "edge must remain manually dispatchable")
         text = (ROOT / ".github/workflows/edge.yml").read_text()
         self.assertIn(
-            "7K-Hiroba/workflows/.github/workflows/edge.yml@b4575a2ef6a0b169c6b7c4960a9fceaee2341492 # v2.3.2",
+            "7K-Hiroba/workflows/.github/workflows/edge.yml@fd6d0f59bac5fe919d53c2b1ad29047eb697fe15 # v2.3.3",
             text,
         )
         self.assertIn("packages: write", text)
@@ -522,6 +522,28 @@ esac
 class ReleaseGateBehaviorTests(unittest.TestCase):
     repository = "7K-Hiroba/monitoring"
     release_branch = "release-please--branches--main"
+    FIXTURE_BASE_MANIFEST = {
+        "charts/monitoring": "0.1.0",
+        "packages/monitoring-stack": "1.3.0",
+        "packages/observability-pack": "0.1.0",
+    }
+
+    @classmethod
+    def fixture_base(cls, overrides=None):
+        base = dict(cls.FIXTURE_BASE_MANIFEST)
+        if overrides:
+            base.update(overrides)
+        return base
+
+    @staticmethod
+    def next_minor(version):
+        major, minor, _patch = (int(part) for part in version.split("."))
+        return f"{major}.{minor + 1}.0"
+
+    @staticmethod
+    def next_patch(version):
+        major, minor, patch = (int(part) for part in version.split("."))
+        return f"{major}.{minor}.{patch + 1}"
 
     @classmethod
     def setUpClass(cls):
@@ -646,7 +668,7 @@ class ReleaseGateBehaviorTests(unittest.TestCase):
         base_manifest=None,
         current_manifest=None,
         current_manifest_text=None,
-        changelog_version="0.2.0",
+        changelog_version=None,
         config=None,
         omit_manifest=False,
         omit_changelog=False,
@@ -660,10 +682,14 @@ class ReleaseGateBehaviorTests(unittest.TestCase):
         existing_tags=(),
         api_error="",
     ):
-        base_manifest = base_manifest or json.loads((ROOT / ".release-please-manifest.json").read_text())
+        base_manifest = base_manifest or self.fixture_base()
         if current_manifest is None:
             current_manifest = dict(base_manifest)
-            current_manifest["charts/monitoring"] = "0.2.0"
+            current_manifest["charts/monitoring"] = self.next_minor(
+                base_manifest["charts/monitoring"]
+            )
+        if changelog_version is None:
+            changelog_version = current_manifest["charts/monitoring"]
         config = config or json.loads((ROOT / "release-please-config.json").read_text())
         base_extra_overrides = base_extra_overrides or {}
         current_extra_overrides = current_extra_overrides or {}
@@ -878,13 +904,15 @@ class ReleaseGateBehaviorTests(unittest.TestCase):
                 self.assertNotEqual(result["exit_code"], 0, result)
 
     def test_release_metadata_and_tags_fail_closed(self):
-        base = json.loads((ROOT / ".release-please-manifest.json").read_text())
+        base = self.fixture_base()
+        chart_version = self.next_minor(base["charts/monitoring"])
+        stack_version = self.next_minor(base["packages/monitoring-stack"])
         invalid = dict(base, **{"charts/monitoring": "01.2.0"})
         unchanged = dict(base)
         downgrade = dict(base, **{"charts/monitoring": "0.0.9"})
         multiple = dict(base, **{
-            "charts/monitoring": "0.2.0",
-            "packages/monitoring-stack": "1.4.0",
+            "charts/monitoring": chart_version,
+            "packages/monitoring-stack": stack_version,
         })
         cases = {
             "missing manifest": {"omit_manifest": True},
@@ -897,13 +925,19 @@ class ReleaseGateBehaviorTests(unittest.TestCase):
             "missing component changelog": {"omit_changelog": True},
             "missing component extra-file": {"omit_extra": True},
             "new extra-file mismatch": {
-                "current_extra_overrides": {"charts/monitoring": "0.3.0"}
+                "current_extra_overrides": {"charts/monitoring": self.next_minor(chart_version)}
             },
             "old extra-file mismatch": {
-                "base_extra_overrides": {"charts/monitoring": "0.1.1"}
+                "base_extra_overrides": {
+                    "charts/monitoring": self.next_patch(base["charts/monitoring"])
+                }
             },
             "unchanged component config drift": {
-                "current_extra_overrides": {"packages/monitoring-stack": "1.3.1"}
+                "current_extra_overrides": {
+                    "packages/monitoring-stack": self.next_patch(
+                        base["packages/monitoring-stack"]
+                    )
+                }
             },
             "component changelog missing version": {"changelog_version": "9.9.9"},
             "manifest absent from PR": {
@@ -924,40 +958,107 @@ class ReleaseGateBehaviorTests(unittest.TestCase):
                     {"filename": "charts/monitoring/CHANGELOG.md"},
                 ]
             },
-            "existing global tag": {"existing_tags": ("v0.2.0",)},
-            "existing component tag": {"existing_tags": ("chart-monitoring-v0.2.0",)},
+            "existing global tag": {"existing_tags": (f"v{chart_version}",)},
+            "existing component tag": {
+                "existing_tags": (f"chart-monitoring-v{chart_version}",)
+            },
             "files API failure": {"api_error": "files"},
             "tag API failure": {"api_error": "tag"},
         }
+        expected_errors = {
+            "unchanged metadata": "release PR must contain exactly one changed component",
+            "multiple deltas": "release PR must contain exactly one changed component",
+            "old extra-file mismatch": (
+                "old component extra-file version does not match the old manifest"
+            ),
+        }
+
+        # Exercise the release-advanced versions that previously collapsed these
+        # fixtures into zero/one deltas and a matching old extra-file. All targets
+        # and overrides are derived from the independent fixture base.
+        release_base = self.fixture_base({
+            "charts/monitoring": "0.1.1",
+            "packages/monitoring-stack": "1.4.0",
+            "packages/observability-pack": "0.1.1",
+        })
+        release_chart = self.next_minor(release_base["charts/monitoring"])
+        release_stack = self.next_minor(release_base["packages/monitoring-stack"])
+        cases.update({
+            "advanced base zero deltas": {
+                "base_manifest": release_base,
+                "current_manifest": dict(release_base),
+            },
+            "advanced base multiple deltas": {
+                "base_manifest": release_base,
+                "current_manifest": dict(release_base, **{
+                    "charts/monitoring": release_chart,
+                    "packages/monitoring-stack": release_stack,
+                }),
+            },
+            "advanced base old extra-file mismatch": {
+                "base_manifest": release_base,
+                "current_manifest": dict(release_base, **{
+                    "charts/monitoring": release_chart,
+                }),
+                "base_extra_overrides": {
+                    "charts/monitoring": self.next_patch(release_base["charts/monitoring"])
+                },
+            },
+        })
+        expected_errors.update({
+            "advanced base zero deltas": "release PR must contain exactly one changed component",
+            "advanced base multiple deltas": "release PR must contain exactly one changed component",
+            "advanced base old extra-file mismatch": (
+                "old component extra-file version does not match the old manifest"
+            ),
+        })
+
         for name, kwargs in cases.items():
             with self.subTest(name=name):
                 result = self.run_gate(**kwargs)
                 self.assertFalse(result["should_release"], result)
                 self.assertNotEqual(result["exit_code"], 0, result)
+                if name in expected_errors:
+                    self.assertIn(expected_errors[name], result["logs"], result)
 
     def test_genuine_chart_and_package_layouts_pass_and_check_both_tags(self):
-        base = json.loads((ROOT / ".release-please-manifest.json").read_text())
-        cases = {
-            "chart": ("charts/monitoring", "0.2.0", "chart-monitoring-v0.2.0"),
-            "stack package": (
-                "packages/monitoring-stack", "1.4.0", "package-monitoring-stack-v1.4.0"
-            ),
+        bases = {
+            "fixture": self.fixture_base(),
+            "advanced release": self.fixture_base({
+                "charts/monitoring": "0.1.1",
+                "packages/monitoring-stack": "1.4.0",
+                "packages/observability-pack": "0.1.1",
+            }),
+        }
+        components = {
+            "chart": ("charts/monitoring", "chart-monitoring"),
+            "stack package": ("packages/monitoring-stack", "package-monitoring-stack"),
             "observability package": (
-                "packages/observability-pack", "0.2.0", "package-observability-pack-v0.2.0"
+                "packages/observability-pack", "package-observability-pack"
             ),
         }
-        for name, (path, version, component_tag) in cases.items():
-            with self.subTest(name=name):
-                current = dict(base)
-                current[path] = version
-                result = self.run_gate(
-                    current_manifest=current,
-                    changelog_version=version,
-                )
-                self.assertTrue(result["should_release"], result)
-                self.assertEqual(result["exit_code"], 0, result)
-                self.assertTrue(any(url.endswith(f"/git/ref/tags/v{version}") for url in result["requests"]))
-                self.assertTrue(any(url.endswith(f"/git/ref/tags/{component_tag}") for url in result["requests"]))
+        for base_name, base in bases.items():
+            for name, (path, component) in components.items():
+                version = self.next_minor(base[path])
+                component_tag = f"{component}-v{version}"
+                with self.subTest(base=base_name, name=name):
+                    current = dict(base)
+                    current[path] = version
+                    result = self.run_gate(
+                        base_manifest=base,
+                        current_manifest=current,
+                        changelog_version=version,
+                    )
+                    self.assertTrue(result["should_release"], result)
+                    self.assertEqual(result["exit_code"], 0, result)
+                    self.assertTrue(any(
+                        url.endswith(f"/git/ref/tags/v{version}")
+                        for url in result["requests"]
+                    ))
+                    self.assertTrue(any(
+                        url.endswith(f"/git/ref/tags/{component_tag}")
+                        for url in result["requests"]
+                    ))
 
     def test_dispatch_is_repair_only(self):
         empty = self.run_gate(event="workflow_dispatch", repair_tag="")

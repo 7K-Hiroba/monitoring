@@ -346,7 +346,7 @@ jobs:
   release:
     needs: gate
     if: needs.gate.outputs.should_release == 'true'
-    uses: 7K-Hiroba/workflows/.github/workflows/release.yml@b4575a2ef6a0b169c6b7c4960a9fceaee2341492 # v2.3.2
+    uses: 7K-Hiroba/workflows/.github/workflows/release.yml@fd6d0f59bac5fe919d53c2b1ad29047eb697fe15 # v2.3.3
     with: {root: ., repair_tag: "${{ inputs.repair_tag }}", app-id: "${{ vars.HIROBA_RELEASE_APP_ID }}"}
     secrets:
       release-private-key: "${{ secrets.HIROBA_RELEASE_PRIVATE_KEY }}"
