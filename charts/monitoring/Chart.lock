@@ -1,10 +1,10 @@
 dependencies:
 - name: mimir-distributed
   repository: oci://ghcr.io/grafana/helm-charts
-  version: 6.2.2
+  version: 6.2.3
 - name: grafana
   repository: oci://ghcr.io/grafana-community/helm-charts
-  version: 14.5.0
+  version: 14.7.1
 - name: loki
   repository: oci://ghcr.io/grafana/helm-charts
   version: 7.7.0
@@ -13,9 +13,9 @@ dependencies:
   version: 1.16.0
 - name: kube-state-metrics
   repository: oci://ghcr.io/prometheus-community/charts
-  version: 9.0.1
+  version: 9.1.1
 - name: prometheus-node-exporter
   repository: oci://ghcr.io/prometheus-community/charts
   version: 5.2.0
-digest: sha256:a2cb1542cef04809ae9140507148b953ca4f8861b7e095e5969fb3027a98cdf8
-generated: "2026-12-01T16:59:53.158089219Z"
+digest: sha256:39a17ba6d3bb2d0f6c9d200d608c032f49aa37bb1fe3c6deb15f0ab8a0503759
+generated: "2026-12-02T15:43:33.51995984Z"
