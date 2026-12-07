@@ -2,7 +2,7 @@
 
 The classified monitoring stack uses the shared `test-stack.yml` lifecycle and **one disposable kind cluster per job**. The workflow library owns the central kind/KRO/ArgoCD/tool pins, exact-content cache, disposable OCI registry, diagnostics, evidence, and cleanup. Consumer phases own only monitoring fixtures and assertions.
 
-For pull requests, the check's `head_sha` remains associated with the reviewed PR head while the default checkout tests the exact merge tree. Evidence `sourceSha` records that merge tree; record both identities when citing hosted results. Push and release callers bind evidence to their exact pushed or released source.
+For pull requests, the check's `head_sha` remains associated with the reviewed PR head while the default checkout tests the exact merge tree. Evidence `sourceSha` records that merge tree; record both identities when citing hosted results. The minimal release path relies on these ordinary PR checks and binds publication to the exact merge SHA; it does not rerun the stack lifecycle.
 
 ## Install
 
@@ -18,6 +18,6 @@ For pull requests, the check's `head_sha` remains associated with the reviewed P
 
 ## What this does not prove
 
-Install/upgrade convergence is not functional production readiness. Alloy transformations/shipping, targeted Mimir rule delivery, Loki/Grafana behavior, and readiness-result validation belong to the kind-less unit/component/container suites. The read-only WorkflowTemplate remains a separate runtime-smoke lane. Actual renderer-driven GitOps dogfood and deployed stage/prod verification remain Phase 3 and owner-approval gated.
+Install/upgrade convergence is not functional production readiness. Evidence explicitly records `functionalE2E: false` and `deployedReadiness: not-tested`. Alloy transformations/shipping, targeted Mimir rule delivery, Loki/Grafana behavior, and readiness-result validation belong to the kind-less unit/component/container suites. The read-only WorkflowTemplate remains a separate runtime-smoke lane. Actual renderer-driven GitOps dogfood and deployed stage/prod verification remain Phase 3 and owner-approval gated.
 
 Do not run kind on the shared executor host or change host sysctls. Run this lane in GitHub-hosted CI.

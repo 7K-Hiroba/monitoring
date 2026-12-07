@@ -19,4 +19,6 @@ See `docs/architecture.md`, `docs/onboarding.md`, `docs/readiness.md`, `docs/run
 
 Use Conventional Commits and immutable workflow/action SHAs. Run unit tests, regeneration checks, real Alloy/promtool/Mimir rule-delivery tests, ephemeral Grafana tests, and the hosted stack/workflow lanes before review. The app-config-v2 `archetype: stack` requires complete `tests/stack` install+same-cluster-upgrade coverage and exact-head evidence. Never edit generated outputs directly. Install/upgrade is not functional production readiness.
 
-The repository is private/pre-v1. Publication, release, companion/Workflow rendering, baseline writes, deployed stage/prod runs, and production sync require their separate approvals. No Grafana identity synchronization, team/principal mapping, folder ACLs, direct-write reconciler, raw observability OCI bundle, puller, PR bot, or embedded UI is included.
+Releases use one aggregate release-please PR, ordinary PR CI, and the producer's single release-environment gate; see `docs/rollout.md`.
+
+The repository is private/pre-v1. Publication, release, companion/Workflow rendering, baseline writes, deployed stage/prod runs, and production sync require their separate approvals. No Grafana identity synchronization, team/principal mapping, folder ACLs, direct-write reconciler, raw observability OCI bundle, puller, release-PR reconciliation bot, or embedded UI is included.

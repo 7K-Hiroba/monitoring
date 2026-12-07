@@ -1,17 +1,11 @@
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import importlib.util
-import io
-import json
 import os
 import subprocess
-import sys
 import tempfile
 import unittest
-import urllib.error
-import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -421,6 +415,13 @@ class StackContractTests(unittest.TestCase):
         self.assertIn("deployment/monitoring-client-kube-state-metrics", install)
         self.assertIn("daemonset/monitoring-client-alloy", install)
         self.assertNotIn('helm upgrade --install "$release"', install + upgrade)
+        producer_root = Path(os.environ.get("HIROBA_WORKFLOW_ROOT", ROOT / ".hiroba/workflows"))
+        runner = (producer_root / "scripts/run-stack-lifecycle.sh").read_text()
+        self.assertIn("functionalE2E:false", runner)
+        self.assertIn('deployedReadiness:"not-tested"', runner)
+        stack_docs = (ROOT / "tests/stack/README.md").read_text()
+        self.assertIn("`functionalE2E: false`", stack_docs)
+        self.assertIn("`deployedReadiness: not-tested`", stack_docs)
 
     def test_application_wait_requires_applied_revision_and_successful_operation(self):
         expected = "sha256:" + "a" * 64
@@ -484,7 +485,7 @@ esac
             text = path.read_text()
             for line in text.splitlines():
                 if "7K-Hiroba/workflows/" in line and "uses:" in line:
-                    self.assertIn("5402252160db6fa514fb3e49f99ac26ea87d9ce9 # v2.4.0", line, f"{path}: mutable workflow pin")
+                    self.assertIn("33985994221997b415cfa882ba652e29822d60d3 # v4.0.0", line, f"{path}: mutable workflow pin")
 
     def test_workflow_direct_checkouts_use_the_same_approved_release(self):
         for path in (ROOT / ".github/workflows").glob("*.yml"):
@@ -493,8 +494,8 @@ esac
                 for step in job.get("steps", []):
                     with_block = step.get("with", {})
                     if with_block.get("repository") == "7K-Hiroba/workflows":
-                        self.assertEqual("5402252160db6fa514fb3e49f99ac26ea87d9ce9", with_block.get("ref"), path)
-                        self.assertIn("ref: 5402252160db6fa514fb3e49f99ac26ea87d9ce9 # v2.4.0", path.read_text())
+                        self.assertEqual("33985994221997b415cfa882ba652e29822d60d3", with_block.get("ref"), path)
+                        self.assertIn("ref: 33985994221997b415cfa882ba652e29822d60d3 # v4.0.0", path.read_text())
 
     def test_release_please_component_tag_identity_is_single_v(self):
         config = self.load("release-please-config.json")
@@ -508,664 +509,51 @@ esac
             self.assertEqual(component, package["component"])
             self.assertIs(False, package.get("include-v-in-tag"))
 
-    def test_edge_release_is_manual_only_and_signed_pin(self):
-        edge = self.load(".github/workflows/edge.yml")
-        triggers = edge.get("on") or edge.get(True) or {}
-        self.assertNotIn("push", triggers, "merges must not trigger edge publication")
-        self.assertIn("workflow_dispatch", triggers, "edge must remain manually dispatchable")
-        text = (ROOT / ".github/workflows/edge.yml").read_text()
-        self.assertIn(
-            "7K-Hiroba/workflows/.github/workflows/edge.yml@5402252160db6fa514fb3e49f99ac26ea87d9ce9 # v2.4.0",
-            text,
+    def test_minimal_release_flow_uses_aggregate_pr_and_producer_gate(self):
+        release = self.load(".github/workflows/release.yml")
+        self.assertEqual({"release"}, set(release["jobs"]))
+        release_job = release["jobs"]["release"]
+        self.assertEqual(
+            {"root": ".", "source-sha": "${{ github.sha }}"},
+            release_job["with"],
         )
-        self.assertIn("packages: write", text)
+        self.assertNotIn("secrets", release_job)
+        self.assertNotIn("environment", release_job)
+        triggers = release.get("on", release.get(True, {}))
+        self.assertEqual({"branches": ["main"]}, triggers["push"])
+        self.assertEqual({}, triggers["workflow_dispatch"])
 
-class ReleaseGateBehaviorTests(unittest.TestCase):
-    repository = "7K-Hiroba/monitoring"
-    release_branch = "release-please--branches--main"
-    FIXTURE_BASE_MANIFEST = {
-        "charts/monitoring": "0.1.0",
-        "packages/monitoring-stack": "1.3.0",
-        "packages/observability-pack": "0.1.0",
-    }
-
-    @classmethod
-    def fixture_base(cls, overrides=None):
-        base = dict(cls.FIXTURE_BASE_MANIFEST)
-        if overrides:
-            base.update(overrides)
-        return base
-
-    @staticmethod
-    def next_minor(version):
-        major, minor, _patch = (int(part) for part in version.split("."))
-        return f"{major}.{minor + 1}.0"
-
-    @staticmethod
-    def next_patch(version):
-        major, minor, patch = (int(part) for part in version.split("."))
-        return f"{major}.{minor}.{patch + 1}"
-
-    @classmethod
-    def setUpClass(cls):
-        workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
-        cls.gate_source = next(
-            step["run"] for step in workflow["jobs"]["gate"]["steps"] if step.get("id") == "gate"
+        propose_workflow = self.load(".github/workflows/release-please.yml")
+        self.assertEqual({"propose"}, set(propose_workflow["jobs"]))
+        propose = propose_workflow["jobs"]["propose"]
+        self.assertEqual({"app-id": "${{ vars.HIROBA_RELEASE_APP_ID }}"}, propose["with"])
+        self.assertEqual(
+            {"release-private-key": "${{ secrets.HIROBA_RELEASE_PRIVATE_KEY }}"},
+            propose["secrets"],
         )
 
-    def git(self, root, *args):
-        return subprocess.run(
-            ["git", "-C", str(root), *args],
-            check=True,
-            text=True,
-            capture_output=True,
-        ).stdout.strip()
-
-    def history(
-        self,
-        root,
-        *,
-        form,
-        branch,
-        merge_subject,
-        base_manifest,
-        current_manifest,
-        current_manifest_text,
-        changelog_version,
-        config,
-        omit_manifest,
-        omit_changelog,
-        omit_extra,
-        root_changelog_only,
-        base_extra_overrides,
-        current_extra_overrides,
-    ):
-        root.mkdir()
-        self.git(root, "init", "-q", "-b", "main")
-        self.git(root, "config", "user.name", "Release Gate Test")
-        self.git(root, "config", "user.email", "release-gate@example.invalid")
-        (root / "release-please-config.json").write_text(json.dumps(config))
-        (root / ".release-please-manifest.json").write_text(json.dumps(base_manifest) + "\n")
-
-        def component_file(path, relative, version):
-            target = root / path / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(f"version: {version}\nname: release-fixture\n")
-            return target
-
-        for path, package in config["packages"].items():
-            changelog = root / path / package["changelog-path"]
-            changelog.parent.mkdir(parents=True, exist_ok=True)
-            changelog.write_text("# Changelog\n")
-            for extra in package.get("extra-files", []):
-                version = base_extra_overrides.get(path, base_manifest[path])
-                component_file(path, extra, version)
-        self.git(root, "add", "--", ".")
-        self.git(root, "commit", "-qm", "chore: base")
-        base_sha = self.git(root, "rev-parse", "HEAD")
-
-        self.git(root, "switch", "-qc", branch)
-        if omit_manifest:
-            (root / ".release-please-manifest.json").unlink()
-        elif current_manifest_text is not None:
-            (root / ".release-please-manifest.json").write_text(current_manifest_text)
-        else:
-            (root / ".release-please-manifest.json").write_text(json.dumps(current_manifest) + "\n")
-
-        deltas = [
-            path for path in set(base_manifest) | set(current_manifest)
-            if base_manifest.get(path) != current_manifest.get(path)
-        ]
-        for index, path in enumerate(config["packages"]):
-            package = config["packages"][path]
-            if path in deltas and not root_changelog_only:
-                changelog = root / path / package["changelog-path"]
-                if omit_changelog and index == 0:
-                    changelog.unlink()
-                else:
-                    version = changelog_version if len(deltas) == 1 else current_manifest[path]
-                    changelog.write_text(
-                        f"# Changelog\n\n## [{version}](https://example.invalid/release) (2026-11-24)\n"
-                    )
-            for extra_index, extra in enumerate(package.get("extra-files", [])):
-                if path not in deltas and path not in current_extra_overrides:
-                    continue
-                target = root / path / extra
-                if omit_extra and index == 0 and extra_index == 0:
-                    target.unlink()
-                    continue
-                version = current_extra_overrides.get(path, current_manifest.get(path, base_manifest[path]))
-                component_file(path, extra, version)
-        if root_changelog_only:
-            (root / "CHANGELOG.md").write_text(
-                f"# Changelog\n\n## [{changelog_version}](https://example.invalid/release)\n"
-            )
-        (root / "release-fixture.txt").write_text(f"{branch} {form}\n")
-        self.git(root, "add", "--", ".")
-        self.git(root, "commit", "-qm", "chore: release producer commit")
-        head_sha = self.git(root, "rev-parse", "HEAD")
-
-        self.git(root, "switch", "-q", "main")
-        if form == "merge":
-            self.git(root, "merge", "-q", "--no-ff", branch, "-m", merge_subject)
-        elif form == "squash":
-            self.git(root, "merge", "-q", "--squash", branch)
-            self.git(root, "commit", "-qm", merge_subject)
-        elif form == "rebase":
-            self.git(root, "cherry-pick", branch)
-        else:
-            self.fail(f"unknown test merge form {form}")
-        return self.git(root, "rev-parse", "HEAD"), base_sha, head_sha
-
-    def run_gate(
-        self,
-        *,
-        event="push",
-        repair_tag="",
-        form="merge",
-        branch=release_branch,
-        title="edited title",
-        merge_subject="edited merge subject",
-        base_manifest=None,
-        current_manifest=None,
-        current_manifest_text=None,
-        changelog_version=None,
-        config=None,
-        omit_manifest=False,
-        omit_changelog=False,
-        omit_extra=False,
-        root_changelog_only=False,
-        base_extra_overrides=None,
-        current_extra_overrides=None,
-        associated=None,
-        pr_transform=None,
-        pr_files=None,
-        existing_tags=(),
-        api_error="",
-    ):
-        base_manifest = base_manifest or self.fixture_base()
-        if current_manifest is None:
-            current_manifest = dict(base_manifest)
-            current_manifest["charts/monitoring"] = self.next_minor(
-                base_manifest["charts/monitoring"]
-            )
-        if changelog_version is None:
-            changelog_version = current_manifest["charts/monitoring"]
-        config = config or json.loads((ROOT / "release-please-config.json").read_text())
-        base_extra_overrides = base_extra_overrides or {}
-        current_extra_overrides = current_extra_overrides or {}
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary) / "consumer"
-            if event == "push":
-                sha, base_sha, head_sha = self.history(
-                    root,
-                    form=form,
-                    branch=branch,
-                    merge_subject=merge_subject,
-                    base_manifest=base_manifest,
-                    current_manifest=current_manifest,
-                    current_manifest_text=current_manifest_text,
-                    changelog_version=changelog_version,
-                    config=config,
-                    omit_manifest=omit_manifest,
-                    omit_changelog=omit_changelog,
-                    omit_extra=omit_extra,
-                    root_changelog_only=root_changelog_only,
-                    base_extra_overrides=base_extra_overrides,
-                    current_extra_overrides=current_extra_overrides,
-                )
-            else:
-                root.mkdir()
-                sha, base_sha, head_sha = "a" * 40, "b" * 40, "c" * 40
-
-            if associated is None:
-                associated = [{"number": 7, "merge_commit_sha": sha}]
-            elif associated == "multiple":
-                associated = [
-                    {"number": 7, "merge_commit_sha": sha},
-                    {"number": 8, "merge_commit_sha": sha},
-                ]
-            pr = {
-                "number": 7,
-                "state": "closed",
-                "merged": True,
-                "merged_at": "2026-11-24T12:00:00Z",
-                "merge_commit_sha": sha,
-                "title": title,
-                "base": {
-                    "ref": "main",
-                    "sha": base_sha,
-                    "repo": {"full_name": self.repository, "fork": False},
-                },
-                "head": {
-                    "ref": branch,
-                    "sha": head_sha,
-                    "repo": {"full_name": self.repository, "fork": False},
-                },
-            }
-            if pr_transform:
-                pr_transform(pr)
-            if pr_files is None:
-                deltas = [
-                    path for path in set(base_manifest) | set(current_manifest)
-                    if base_manifest.get(path) != current_manifest.get(path)
-                ]
-                component_path = deltas[0] if deltas else "charts/monitoring"
-                package = config["packages"][component_path]
-                filenames = {".release-please-manifest.json"}
-                if root_changelog_only:
-                    filenames.add("CHANGELOG.md")
-                else:
-                    filenames.add(f"{component_path}/{package['changelog-path']}")
-                filenames.update(
-                    f"{component_path}/{extra}" for extra in package.get("extra-files", [])
-                )
-                pr_files = [{"filename": filename} for filename in sorted(filenames)]
-
-            class Response:
-                def __init__(self, payload):
-                    self.payload = json.dumps(payload).encode()
-                    self.headers = {}
-
-                def __enter__(self):
-                    return self
-
-                def __exit__(self, *args):
-                    return None
-
-                def read(self):
-                    return self.payload
-
-            requests = []
-
-            def fake_urlopen(request, timeout):
-                self.assertEqual(timeout, 30)
-                url = request.full_url
-                requests.append(url)
-                path = urllib.parse.urlsplit(url).path
-                prefix = f"/repos/{self.repository}"
-                association_path = f"{prefix}/commits/{sha}/pulls"
-                detail_path = f"{prefix}/pulls/7"
-                files_path = f"{detail_path}/files"
-
-                def reply(payload, status=200):
-                    if status != 200:
-                        raise urllib.error.HTTPError(
-                            url, status, "mock API response", None, io.BytesIO(b"{}")
-                        )
-                    return Response(payload)
-
-                if path == association_path:
-                    if api_error == "association":
-                        return reply({}, 500)
-                    return reply(associated)
-                if path == detail_path:
-                    if api_error == "detail":
-                        return reply({}, 500)
-                    return reply(pr)
-                if path == files_path:
-                    if api_error == "files":
-                        return reply({}, 500)
-                    return reply(pr_files)
-                if path.startswith(f"{prefix}/git/ref/tags/"):
-                    if api_error == "tag":
-                        return reply({}, 500)
-                    tag = urllib.parse.unquote(path.rsplit("/", 1)[-1])
-                    if tag in existing_tags:
-                        return reply({"ref": f"refs/tags/{tag}"})
-                    return reply({}, 404)
-                return reply({}, 500)
-
-            output = Path(temporary) / "github-output"
-            output.write_text("")
-            namespace = {"__name__": "release_gate_test"}
-            exec(compile(self.gate_source, ".github/workflows/release.yml", "exec"), namespace)
-            env = {
-                "CHECKOUT_ROOT": str(root),
-                "GITHUB_API_URL": "https://api.github.test",
-                "GITHUB_REPOSITORY": self.repository,
-                "GITHUB_SHA": sha,
-                "GITHUB_REF": "refs/heads/main",
-                "GITHUB_EVENT_NAME": event,
-                "GITHUB_OUTPUT": str(output),
-                "GH_TOKEN": "unit-test-token",
-                "REPAIR_TAG": repair_tag,
-            }
-            stdout, stderr = io.StringIO(), io.StringIO()
-            exit_code = 0
-            with mock.patch.dict(os.environ, env), mock.patch.dict(namespace, {"urlopen": fake_urlopen}):
-                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-                    try:
-                        namespace["main"]()
-                    except SystemExit as error:
-                        exit_code = error.code or 0
-            lines = output.read_text().splitlines()
-            self.assertEqual(len(lines), 1, lines)
-            should_release = lines[0] == "should_release=true"
-            self.assertIn(lines[0], ("should_release=true", "should_release=false"))
-            return {
-                "should_release": should_release,
-                "exit_code": exit_code,
-                "logs": stdout.getvalue() + stderr.getvalue(),
-                "requests": requests,
-            }
-
-    def test_only_genuine_release_pr_results_enable_release(self):
-        for form in ("merge", "squash", "rebase"):
-            with self.subTest(form=form):
-                result = self.run_gate(
-                    form=form,
-                    title="an edited title is not an identity",
-                    merge_subject="chore: release forged-looking subject",
-                )
-                self.assertTrue(result["should_release"], result)
-                self.assertEqual(result["exit_code"], 0, result)
-
-    def test_ordinary_and_forged_subjects_skip_stable_release(self):
-        cases = {
-            "no merged PR": {"associated": []},
-            "ordinary merge with chore subject": {
-                "branch": "feature/ordinary",
-                "merge_subject": "chore: release not-a-release",
-            },
-            "forged title and subject": {
-                "branch": "feature/forged",
-                "title": "chore: release forged",
-                "merge_subject": "chore: release forged",
-            },
-        }
-        for name, kwargs in cases.items():
-            with self.subTest(name=name):
-                result = self.run_gate(**kwargs)
-                self.assertFalse(result["should_release"], result)
-                self.assertEqual(result["exit_code"], 0, result)
-
-    def test_release_pr_identity_and_api_fail_closed(self):
-        cases = {
-            "wrong head repository": lambda pr: pr["head"]["repo"].update(full_name="fork/monitoring"),
-            "fork head repository": lambda pr: pr["head"]["repo"].update(fork=True),
-            "wrong base branch": lambda pr: pr["base"].update(ref="develop"),
-            "wrong base repository": lambda pr: pr["base"]["repo"].update(full_name="fork/monitoring"),
-            "wrong merged SHA": lambda pr: pr.update(merge_commit_sha="0" * 40),
-            "not merged": lambda pr: pr.update(merged=False, merged_at=None),
-        }
-        for name, transform in cases.items():
-            with self.subTest(name=name):
-                result = self.run_gate(pr_transform=transform)
-                self.assertFalse(result["should_release"], result)
-                self.assertNotEqual(result["exit_code"], 0, result)
-        for name, kwargs in {
-            "ambiguous merged PRs": {"associated": "multiple"},
-            "association API failure": {"api_error": "association"},
-            "detail API failure": {"api_error": "detail"},
-        }.items():
-            with self.subTest(name=name):
-                result = self.run_gate(**kwargs)
-                self.assertFalse(result["should_release"], result)
-                self.assertNotEqual(result["exit_code"], 0, result)
-
-    def test_release_metadata_and_tags_fail_closed(self):
-        base = self.fixture_base()
-        chart_version = self.next_minor(base["charts/monitoring"])
-        stack_version = self.next_minor(base["packages/monitoring-stack"])
-        invalid = dict(base, **{"charts/monitoring": "01.2.0"})
-        unchanged = dict(base)
-        downgrade = dict(base, **{"charts/monitoring": "0.0.9"})
-        multiple = dict(base, **{
-            "charts/monitoring": chart_version,
-            "packages/monitoring-stack": stack_version,
-        })
-        cases = {
-            "missing manifest": {"omit_manifest": True},
-            "invalid manifest JSON": {"current_manifest_text": "{"},
-            "invalid semver": {"current_manifest": invalid},
-            "unchanged metadata": {"current_manifest": unchanged},
-            "downgrade": {"current_manifest": downgrade, "changelog_version": "0.0.9"},
-            "multiple deltas": {"current_manifest": multiple},
-            "root changelog only": {"root_changelog_only": True},
-            "missing component changelog": {"omit_changelog": True},
-            "missing component extra-file": {"omit_extra": True},
-            "new extra-file mismatch": {
-                "current_extra_overrides": {"charts/monitoring": self.next_minor(chart_version)}
-            },
-            "old extra-file mismatch": {
-                "base_extra_overrides": {
-                    "charts/monitoring": self.next_patch(base["charts/monitoring"])
-                }
-            },
-            "unchanged component config drift": {
-                "current_extra_overrides": {
-                    "packages/monitoring-stack": self.next_patch(
-                        base["packages/monitoring-stack"]
-                    )
-                }
-            },
-            "component changelog missing version": {"changelog_version": "9.9.9"},
-            "manifest absent from PR": {
-                "pr_files": [
-                    {"filename": "charts/monitoring/CHANGELOG.md"},
-                    {"filename": "charts/monitoring/Chart.yaml"},
-                ]
-            },
-            "component changelog absent from PR": {
-                "pr_files": [
-                    {"filename": ".release-please-manifest.json"},
-                    {"filename": "charts/monitoring/Chart.yaml"},
-                ]
-            },
-            "extra-file absent from PR": {
-                "pr_files": [
-                    {"filename": ".release-please-manifest.json"},
-                    {"filename": "charts/monitoring/CHANGELOG.md"},
-                ]
-            },
-            "existing global tag": {"existing_tags": (f"v{chart_version}",)},
-            "existing component tag": {
-                "existing_tags": (f"chart-monitoring-v{chart_version}",)
-            },
-            "files API failure": {"api_error": "files"},
-            "tag API failure": {"api_error": "tag"},
-        }
-        expected_errors = {
-            "unchanged metadata": "release PR must contain exactly one changed component",
-            "multiple deltas": "release PR must contain exactly one changed component",
-            "old extra-file mismatch": (
-                "old component extra-file version does not match the old manifest"
-            ),
-        }
-
-        # Exercise the release-advanced versions that previously collapsed these
-        # fixtures into zero/one deltas and a matching old extra-file. All targets
-        # and overrides are derived from the independent fixture base.
-        release_base = self.fixture_base({
-            "charts/monitoring": "0.1.1",
-            "packages/monitoring-stack": "1.4.0",
-            "packages/observability-pack": "0.1.1",
-        })
-        release_chart = self.next_minor(release_base["charts/monitoring"])
-        release_stack = self.next_minor(release_base["packages/monitoring-stack"])
-        cases.update({
-            "advanced base zero deltas": {
-                "base_manifest": release_base,
-                "current_manifest": dict(release_base),
-            },
-            "advanced base multiple deltas": {
-                "base_manifest": release_base,
-                "current_manifest": dict(release_base, **{
-                    "charts/monitoring": release_chart,
-                    "packages/monitoring-stack": release_stack,
-                }),
-            },
-            "advanced base old extra-file mismatch": {
-                "base_manifest": release_base,
-                "current_manifest": dict(release_base, **{
-                    "charts/monitoring": release_chart,
-                }),
-                "base_extra_overrides": {
-                    "charts/monitoring": self.next_patch(release_base["charts/monitoring"])
-                },
-            },
-        })
-        expected_errors.update({
-            "advanced base zero deltas": "release PR must contain exactly one changed component",
-            "advanced base multiple deltas": "release PR must contain exactly one changed component",
-            "advanced base old extra-file mismatch": (
-                "old component extra-file version does not match the old manifest"
-            ),
-        })
-
-        for name, kwargs in cases.items():
-            with self.subTest(name=name):
-                result = self.run_gate(**kwargs)
-                self.assertFalse(result["should_release"], result)
-                self.assertNotEqual(result["exit_code"], 0, result)
-                if name in expected_errors:
-                    self.assertIn(expected_errors[name], result["logs"], result)
-
-    def test_genuine_chart_and_package_layouts_pass_and_check_both_tags(self):
-        bases = {
-            "fixture": self.fixture_base(),
-            "advanced release": self.fixture_base({
-                "charts/monitoring": "0.1.1",
-                "packages/monitoring-stack": "1.4.0",
-                "packages/observability-pack": "0.1.1",
-            }),
-        }
-        components = {
-            "chart": ("charts/monitoring", "chart-monitoring"),
-            "stack package": ("packages/monitoring-stack", "package-monitoring-stack"),
-            "observability package": (
-                "packages/observability-pack", "package-observability-pack"
-            ),
-        }
-        for base_name, base in bases.items():
-            for name, (path, component) in components.items():
-                version = self.next_minor(base[path])
-                component_tag = f"{component}-v{version}"
-                with self.subTest(base=base_name, name=name):
-                    current = dict(base)
-                    current[path] = version
-                    result = self.run_gate(
-                        base_manifest=base,
-                        current_manifest=current,
-                        changelog_version=version,
-                    )
-                    self.assertTrue(result["should_release"], result)
-                    self.assertEqual(result["exit_code"], 0, result)
-                    self.assertTrue(any(
-                        url.endswith(f"/git/ref/tags/v{version}")
-                        for url in result["requests"]
-                    ))
-                    self.assertTrue(any(
-                        url.endswith(f"/git/ref/tags/{component_tag}")
-                        for url in result["requests"]
-                    ))
-
-    def test_dispatch_is_repair_only(self):
-        empty = self.run_gate(event="workflow_dispatch", repair_tag="")
-        self.assertFalse(empty["should_release"], empty)
-        self.assertEqual(empty["exit_code"], 0, empty)
-        self.assertIn("repair_tag", empty["logs"])
-        self.assertEqual(empty["requests"], [])
-
-        repair = self.run_gate(event="workflow_dispatch", repair_tag="v1.1.0")
-        self.assertTrue(repair["should_release"], repair)
-        self.assertEqual(repair["exit_code"], 0, repair)
-        self.assertEqual(repair["requests"], [])
-
-    def test_release_please_credential_preflight_handles_each_missing_input(self):
-        workflow = yaml.safe_load((ROOT / ".github/workflows/release-please.yml").read_text())
-        jobs = workflow["jobs"]
-        script = next(
-            step["run"]
-            for step in jobs["preflight"]["steps"]
-            if step.get("id") == "credentials"
+        workflow_text = "\n".join(
+            path.read_text() for path in (ROOT / ".github/workflows").glob("*.yml")
         )
-        for app_id, private_key, configured in (
-            ("", "", "false"),
-            ("12345", "", "false"),
-            ("", "private-key-material", "false"),
-            ("12345", "private-key-material", "true"),
+        for forbidden in (
+            "component-path", "reconcile-release", "derive-required-checks",
+            "ruleset", "check-publisher-identity", "EXPECTED_PUBLISHER", "repair_tag",
         ):
-            with self.subTest(app_id=bool(app_id), private_key=bool(private_key)):
-                with tempfile.TemporaryDirectory() as temporary:
-                    output = Path(temporary) / "output"
-                    env = os.environ.copy()
-                    env.update(
-                        RELEASE_APP_ID=app_id,
-                        RELEASE_PRIVATE_KEY=private_key,
-                        GITHUB_OUTPUT=str(output),
-                    )
-                    result = subprocess.run(
-                        ["bash", "-c", script], env=env, text=True, capture_output=True, check=False
-                    )
-                    contents = output.read_text()
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(contents, f"configured={configured}\n")
-                    if private_key:
-                        self.assertNotIn(private_key, result.stdout + result.stderr + contents)
-        self.assertEqual(jobs["propose"]["needs"], "preflight")
-        self.assertEqual(jobs["propose"]["if"], "needs.preflight.outputs.configured == 'true'")
-        self.assertEqual(jobs["not-configured"]["if"], "needs.preflight.outputs.configured != 'true'")
-        self.assertNotIn("secrets.", str(jobs["propose"]["if"]))
+            self.assertNotIn(forbidden, workflow_text)
+        for removed in ("edge.yml", "chart-repair.yml"):
+            self.assertFalse((ROOT / ".github/workflows" / removed).exists())
 
-        triggers = workflow.get("on", workflow.get(True, {}))
-        self.assertEqual(triggers["push"], {"branches": ["main"]})
-        dispatch = triggers["workflow_dispatch"]["inputs"]["component-path"]
-        self.assertEqual(dispatch["type"], "string")
-        self.assertIs(dispatch["required"], True)
-        self.assertNotIn("default", dispatch)
-        propose_with = jobs["propose"]["with"]
-        self.assertEqual(propose_with["component-path"], "${{ inputs.component-path }}")
-        for forbidden in ("release-as", "release-type", "component", "library-mode"):
-            self.assertNotIn(forbidden, propose_with)
-
-        producer_root = Path(os.environ.get("HIROBA_WORKFLOW_ROOT", ROOT / ".hiroba/workflows"))
-        producer_workflow = yaml.safe_load(
-            (producer_root / ".github/workflows/release-please.yml").read_text()
-        )
-        producer_steps = producer_workflow["jobs"]["propose"]["steps"]
-        by_id = {step.get("id"): step for step in producer_steps if step.get("id")}
-        self.assertIn("inputs.component-path == ''", by_id["select"]["if"])
-        self.assertNotIn("path", by_id["select"]["with"])
-        filtered = by_id["select-filtered"]
-        self.assertIn("inputs.component-path != ''", filtered["if"])
-        self.assertIn("inputs.library-mode == false", filtered["if"])
-        for forbidden in ("--release-as", "--release-type", "--component ", "--dry-run"):
-            self.assertNotIn(forbidden, filtered["run"])
-        self.assertIn("filtered component-path selection is forbidden in library mode", by_id["gate"]["run"])
-
-        scripts = str(producer_root / "scripts")
-        sys.path.insert(0, scripts)
-        try:
-            spec = importlib.util.spec_from_file_location(
-                "monitoring_release_selection_contract", producer_root / "scripts/lib/release_selection.py"
-            )
-            selection = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(selection)
-            self.assertEqual(
-                selection.validate_component_path(ROOT, "charts/monitoring"), "charts/monitoring"
-            )
-            for value in (
-                "", "chart-monitoring", "charts/unknown", "./charts/monitoring",
-                "charts/monitoring/", "../charts/monitoring", "/charts/monitoring",
-                "charts\\monitoring",
-            ):
-                with self.subTest(component_path=value):
-                    with self.assertRaises(ValueError):
-                        selection.validate_component_path(ROOT, value)
-            with tempfile.TemporaryDirectory() as temporary:
-                ambiguous = Path(temporary)
-                config = json.loads((ROOT / "release-please-config.json").read_text())
-                config["packages"]["charts//monitoring"] = config["packages"]["charts/monitoring"]
-                (ambiguous / "release-please-config.json").write_text(json.dumps(config))
-                manifest = json.loads((ROOT / ".release-please-manifest.json").read_text())
-                manifest["charts//monitoring"] = manifest["charts/monitoring"]
-                (ambiguous / ".release-please-manifest.json").write_text(json.dumps(manifest))
-                with self.assertRaisesRegex(ValueError, "ambiguous normalized"):
-                    selection.validate_component_path(ambiguous, "charts/monitoring")
-        finally:
-            sys.path.remove(scripts)
+    def test_all_six_ordinary_pr_workflows_remain_enabled(self):
+        for name in (
+            "chart-ci.yml", "integration.yml", "observability.yml",
+            "runtime-smoke.yml", "test-packages.yml", "validate.yml",
+        ):
+            with self.subTest(workflow=name):
+                workflow = self.load(f".github/workflows/{name}")
+                triggers = workflow.get("on", workflow.get(True, {}))
+                self.assertIn("pull_request", triggers)
+        smoke = self.load(".github/workflows/runtime-smoke.yml")
+        self.assertEqual({"root": "."}, smoke["jobs"]["smoke"]["with"])
 
 
 if __name__ == "__main__":
