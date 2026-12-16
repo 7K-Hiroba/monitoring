@@ -16,6 +16,6 @@ dependencies:
   version: 9.0.1
 - name: prometheus-node-exporter
   repository: oci://ghcr.io/prometheus-community/charts
-  version: 5.2.0
-digest: sha256:a2cb1542cef04809ae9140507148b953ca4f8861b7e095e5969fb3027a98cdf8
-generated: "2026-12-01T16:59:53.158089219Z"
+  version: 6.0.1
+digest: sha256:ba721b39c012753749f9ffc6f1d65da01a0ce52338439d5813df73f631099724
+generated: "2026-12-16T19:15:53.043687749Z"
