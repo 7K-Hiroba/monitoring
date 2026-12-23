@@ -6,6 +6,6 @@ permissions: {contents: read}
 concurrency: {group: "hiroba-release-${{ github.repository }}", cancel-in-progress: false}
 jobs:
   release:
-    uses: 7K-Hiroba/workflows/.github/workflows/release.yml@33985994221997b415cfa882ba652e29822d60d3 # v4.0.0
+    uses: 7K-Hiroba/workflows/.github/workflows/release.yml@c2bc41ac589e881ba252d89083b177ea7576af88 # v4.0.1
     with: {root: ., source-sha: "${{ github.sha }}"}
     permissions: {contents: write, packages: write, id-token: write, attestations: write, artifact-metadata: write}
