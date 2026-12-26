@@ -4,7 +4,7 @@ dependencies:
   version: 6.2.2
 - name: grafana
   repository: oci://ghcr.io/grafana-community/helm-charts
-  version: 14.5.0
+  version: 15.7.0
 - name: loki
   repository: oci://ghcr.io/grafana/helm-charts
   version: 7.7.0
@@ -17,5 +17,5 @@ dependencies:
 - name: prometheus-node-exporter
   repository: oci://ghcr.io/prometheus-community/charts
   version: 5.2.0
-digest: sha256:a2cb1542cef04809ae9140507148b953ca4f8861b7e095e5969fb3027a98cdf8
-generated: "2026-12-01T16:59:53.158089219Z"
+digest: sha256:45f8c6a5b1203571797d554227f48868840b4cfb4021c73c4f31a37c4514510d
+generated: "2026-12-26T14:44:43.104086325Z"
